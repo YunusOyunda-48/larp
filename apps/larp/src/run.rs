@@ -77,6 +77,7 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    let crash_log = title_crash_log(&storage);
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -85,7 +86,7 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     larp_hle::modules::files::mount_at('G', title_dir);
-    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    let temp = title_temp_dir(&cfg, title.id)?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
     // The command line's console, else the one chosen in the settings menu
@@ -218,7 +219,7 @@ pub fn run(
     }
     drop(original);
     larp_loader::report_crashes();
-    larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    larp_loader::log_crashes_to(crash_log);
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -528,6 +529,46 @@ mod runtimes_hint_tests {
         std::fs::create_dir_all(dir.join("fsr")).unwrap();
         assert!(super::runtimes_hint(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Mounts the title's scratch drive (`T:`) under the cache root so temp files
+/// and crash minidumps stay out of the save/data folder (#3443).
+fn title_temp_dir(cfg: &larp_core::Config, title_id: u32) -> Result<std::path::PathBuf> {
+    cfg.cache_subdir(&format!("{title_id:08X}/temp"))
+}
+
+/// Keeps `crashes.log` beside the title's `storage` directory in `data/<TitleId>/`.
+fn title_crash_log(storage: &Path) -> std::path::PathBuf {
+    storage.with_file_name("crashes.log")
+}
+
+#[cfg(test)]
+mod title_temp_tests {
+    use super::{title_crash_log, title_temp_dir};
+    use larp_core::Config;
+
+    #[test]
+    fn title_temp_lives_under_cache_while_crashes_log_stays_beside_storage() {
+        let root = std::env::temp_dir().join(format!("larp-title-temp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = Config {
+            game_dir: None,
+            cache_dir: root.join("cache"),
+            data_dir: root.join("data"),
+        };
+
+        let temp = title_temp_dir(&cfg, 0x7952_987A).unwrap();
+        let storage = cfg.data_subdir("7952987A/storage").unwrap();
+        let crash_log = title_crash_log(&storage);
+
+        assert_eq!(temp, cfg.cache_dir.join("7952987A").join("temp"));
+        assert!(temp.is_dir());
+        assert!(!cfg.data_dir.join("7952987A").join("temp").exists());
+        assert_eq!(crash_log, cfg.data_dir.join("7952987A").join("crashes.log"));
+        assert!(!crash_log.starts_with(&cfg.cache_dir));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
