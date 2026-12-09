@@ -76,19 +76,33 @@ fn os_runtime() -> u32 {
 
 /// The `D3D12SDKVersion` a `D3D12Core.dll` exports (a PE32+ data export).
 fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
-    let u16_at = |at: usize| Some(u16::from_le_bytes(dll.get(at..at + 2)?.try_into().ok()?));
-    let u32_at = |at: usize| Some(u32::from_le_bytes(dll.get(at..at + 4)?.try_into().ok()?));
+    let u16_at = |at: usize| {
+        let end = at.checked_add(2)?;
+        Some(u16::from_le_bytes(dll.get(at..end)?.try_into().ok()?))
+    };
+    let u32_at = |at: usize| {
+        let end = at.checked_add(4)?;
+        Some(u32::from_le_bytes(dll.get(at..end)?.try_into().ok()?))
+    };
     let pe = u32_at(0x3c)? as usize;
-    (dll.get(pe..pe + 4)? == b"PE\0\0").then_some(())?;
-    let sections = usize::from(u16_at(pe + 6)?);
-    let optional = pe + 24;
-    let table = optional + usize::from(u16_at(pe + 20)?);
+    (dll.get(pe..pe.checked_add(4)?)? == b"PE\0\0").then_some(())?;
+    let sections = usize::from(u16_at(pe.checked_add(6)?)?);
+    let opt_size = usize::from(u16_at(pe.checked_add(20)?)?);
+    let optional = pe.checked_add(24)?;
+    let table = optional.checked_add(opt_size)?;
     // PE32+ only: the export directory is the first data directory, at 112.
-    (u16_at(optional)? == 0x20b).then_some(())?;
+    (opt_size >= 120 && u16_at(optional)? == 0x20b).then_some(())?;
+    (u32_at(optional.checked_add(108)?)? >= 1).then_some(())?;
+    let sections = sections.min(dll.len().saturating_sub(table) / 40);
     let offset = |rva: u32| -> Option<usize> {
         (0..sections).find_map(|i| {
-            let s = table + i * 40;
-            let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
+            let s = table.checked_add(i * 40)?;
+            let (size, va, raw_size, raw) = (
+                u32_at(s.checked_add(8)?)?,
+                u32_at(s.checked_add(12)?)?,
+                u32_at(s.checked_add(16)?)?,
+                u32_at(s.checked_add(20)?)?,
+            );
             // A corrupt or hostile header can hold an `va` near `u32::MAX`
             // whose end wraps; checked arithmetic treats that as no match.
             // The offset `rva - va + raw` can overflow the same way.
@@ -99,19 +113,30 @@ fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
             None
         })
     };
-    let exports = offset(u32_at(optional + 112)?)?;
-    // NumberOfNames, AddressOfFunctions, AddressOfNames, AddressOfNameOrdinals.
-    let count = u32_at(exports + 24)? as usize;
-    let functions_at = offset(u32_at(exports + 28)?)?;
-    let names_at = offset(u32_at(exports + 32)?)?;
-    let ordinals_at = offset(u32_at(exports + 36)?)?;
-    (0..count).find_map(|i| {
+    let export_rva = u32_at(optional.checked_add(112)?)?;
+    let export_size = u32_at(optional.checked_add(116)?)?;
+    (export_rva != 0 && export_size != 0).then_some(())?;
+    let exports = offset(export_rva)?;
+    let export_end = export_rva.checked_add(export_size)?;
+    // NumberOfFunctions, NumberOfNames, AddressOfFunctions, AddressOfNames, AddressOfNameOrdinals.
+    let num_functions = u32_at(exports.checked_add(20)?)? as usize;
+    let count = u32_at(exports.checked_add(24)?)? as usize;
+    let functions_at = offset(u32_at(exports.checked_add(28)?)?)?;
+    let names_at = offset(u32_at(exports.checked_add(32)?)?)?;
+    let ordinals_at = offset(u32_at(exports.checked_add(36)?)?)?;
+    let max_names = (dll.len().saturating_sub(names_at) / 4)
+        .min(dll.len().saturating_sub(ordinals_at) / 2);
+    (0..count.min(max_names)).find_map(|i| {
         let name = offset(u32_at(names_at + 4 * i)?)?;
-        if dll.get(name..name + 16)? != b"D3D12SDKVersion\0" {
+        if dll.get(name..name.checked_add(16)?)? != b"D3D12SDKVersion\0" {
             return None;
         }
         let ordinal = usize::from(u16_at(ordinals_at + 2 * i)?);
-        u32_at(offset(u32_at(functions_at + 4 * ordinal)?)?)
+        (ordinal < num_functions).then_some(())?;
+        let target_rva = u32_at(functions_at.checked_add(4 * ordinal)?)?;
+        // Per PE/COFF §6.3.2, an export RVA inside the export directory is a forwarder string.
+        (!(export_rva..export_end).contains(&target_rva)).then_some(())?;
+        u32_at(offset(target_rva)?)
     })
 }
 
@@ -175,9 +200,12 @@ mod tests {
         dll[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
         dll[pe + 20..pe + 22].copy_from_slice(&120u16.to_le_bytes()); // SizeOfOptionalHeader
         dll[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes()); // PE32+
+        dll[optional + 108..optional + 112].copy_from_slice(&1u32.to_le_bytes()); // NumberOfRvaAndSizes
         dll[optional + 112..optional + 116].copy_from_slice(&va.to_le_bytes());
-        // One name, "D3D12SDKVersion", whose function points at the value.
+        dll[optional + 116..optional + 120].copy_from_slice(&0x42u32.to_le_bytes());
+        // One function and one name, "D3D12SDKVersion", whose function points at the value.
         // (Wrapping: a section whose end wraps u32 holds no export data.)
+        put(va.wrapping_add(20), (1u32).to_le_bytes().to_vec()); // NumberOfFunctions
         put(va.wrapping_add(24), (1u32).to_le_bytes().to_vec()); // NumberOfNames
         put(va.wrapping_add(28), va.wrapping_add(0x28).to_le_bytes().to_vec()); // AddressOfFunctions
         put(va.wrapping_add(32), va.wrapping_add(0x2c).to_le_bytes().to_vec()); // AddressOfNames
@@ -214,5 +242,50 @@ mod tests {
         // `va + size` overflows u32: checked arithmetic treats it as no
         // match rather than panicking (debug) or wrapping (release).
         assert_eq!(exported_sdk_version(&synthetic_pe(u32::MAX - 8, 16)), None);
+    }
+
+    #[test]
+    fn missing_or_short_export_data_directory_exports_no_version() {
+        let pe = 0x80usize;
+        let optional = pe + 24;
+
+        let mut no_dirs = synthetic_pe(0x1000, 0x60);
+        no_dirs[optional + 108..optional + 112].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&no_dirs), None);
+
+        let mut short_opt = synthetic_pe(0x1000, 0x60);
+        short_opt[pe + 20..pe + 22].copy_from_slice(&112u16.to_le_bytes());
+        assert_eq!(exported_sdk_version(&short_opt), None);
+    }
+
+    #[test]
+    fn inflated_name_count_does_not_spin_past_buffer() {
+        let mut dll = synthetic_pe(0x1000, 0x60);
+        // Set NumberOfNames to u32::MAX and overwrite the single name so the loop scans all names.
+        dll[0x200 + 24..0x200 + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+        dll[0x200 + 0x32..0x200 + 0x32 + 16].copy_from_slice(b"OtherExportName\0");
+        assert_eq!(exported_sdk_version(&dll), None);
+    }
+
+    #[test]
+    fn ordinal_past_number_of_functions_exports_no_version() {
+        let mut dll = synthetic_pe(0x1000, 0x80);
+        // Relocate AddressOfNames[0] to 0x1050 (pointing to D3D12SDKVersion at 0x1032)
+        // so 0x22c can act as AddressOfFunctions[1] pointing to the valid version at 0x1042.
+        dll[0x200 + 32..0x200 + 36].copy_from_slice(&0x1050u32.to_le_bytes());
+        dll[0x200 + 0x50..0x200 + 0x54].copy_from_slice(&0x1032u32.to_le_bytes());
+        dll[0x200 + 0x2c..0x200 + 0x30].copy_from_slice(&0x1042u32.to_le_bytes());
+        dll[0x200 + 0x30..0x200 + 0x32].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(exported_sdk_version(&dll), None);
+    }
+
+    #[test]
+    fn forwarded_export_inside_export_directory_exports_no_version() {
+        let pe = 0x80usize;
+        let optional = pe + 24;
+        let mut dll = synthetic_pe(0x1000, 0x60);
+        // Expand export directory size (0x46) so the target RVA 0x1042 falls inside 0x1000..0x1046.
+        dll[optional + 116..optional + 120].copy_from_slice(&0x46u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&dll), None);
     }
 }
